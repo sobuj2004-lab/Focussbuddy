@@ -1,0 +1,242 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>FocusBuddy - Teacher Dashboard</title>
+  <style>
+    body{font-family:Arial;padding:18px}
+    h1{margin-bottom:8px}
+    .controls{margin-bottom:10px}
+    .summary{font-size:18px;margin:12px 0;padding:10px;background:#eef6ff;border-left:5px solid #007bff;display:inline-block}
+    #chartContainer{width:100%;max-width:1100px;margin-top:10px}
+    table{border-collapse:collapse;width:100%;margin-top:10px}
+    th,td{border:1px solid #ccc;padding:8px;text-align:left}
+    th{background:#f4f4f4}
+    select,input,button{margin-right:8px;padding:6px}
+    .notify { background:#fff3cd;border:1px solid #ffeeba;padding:8px;margin-top:8px;border-radius:4px }
+    .leaderboard{display:inline-block;margin-left:16px;vertical-align:middle}
+  </style>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+</head>
+<body>
+  <h1>📊 FocusBuddy - Teacher Dashboard</h1>
+
+  <div class="controls">
+    <label>Student:
+      <select id="userSelect" onchange="onUserChange()">
+        <option value="">All</option>
+      </select>
+    </label>
+
+    <button onclick="setPreset('today')">Today</button>
+    <button onclick="setPreset('week')">Last 7 days</button>
+    <button onclick="setPreset('all')">All</button>
+
+    <label>From: <input type="datetime-local" id="startInput"></label>
+    <label>To: <input type="datetime-local" id="endInput"></label>
+    <button onclick="reloadWithRange()">Apply Range</button>
+
+    <button onclick="downloadCSV()">Download CSV</button>
+
+    <button id="liveToggle" onclick="toggleLive()">Start Live</button>
+    <span id="liveIndicator" style="display:none;margin-left:8px;color:green;font-weight:bold">LIVE</span>
+
+    <div class="leaderboard" id="leaderboard"></div>
+  </div>
+
+  <div id="summary" class="summary">Loading summary...</div>
+  <div id="notifyArea"></div>
+
+  <div id="chartContainer">
+    <canvas id="focusChart"></canvas>
+  </div>
+
+  <table id="dataTable">
+    <thead><tr><th>Time</th><th>User</th><th>Status</th></tr></thead>
+    <tbody></tbody>
+  </table>
+
+<script>
+let currentPreset='all', currentStart=null, currentEnd=null;
+let liveEnabled=false, es=null;
+let myChart=null;
+
+// load users for dropdown
+async function loadUsers(){
+  const res = await fetch('/api/users');
+  const users = await res.json();
+  const sel = document.getElementById('userSelect');
+  sel.innerHTML = '<option value="">All</option>';
+  users.forEach(u=>{
+    const o = document.createElement('option'); o.value=u; o.textContent=u; sel.appendChild(o);
+  });
+}
+loadUsers();
+
+// fetch with filters
+async function fetchData({live=false, n=500} = {}){
+  let url='/api/data';
+  const params=[];
+  const user = document.getElementById('userSelect').value;
+  if(user) params.push(`user=${encodeURIComponent(user)}`);
+  if(currentPreset && currentPreset!=='all' && currentPreset!=='range') params.push(`preset=${currentPreset}`);
+  if(currentPreset === 'range' && currentStart) params.push(`start=${encodeURIComponent(currentStart)}`);
+  if(currentPreset === 'range' && currentEnd) params.push(`end=${encodeURIComponent(currentEnd)}`);
+  if(live) { params.push('live=1'); params.push(`n=${n}`); }
+  if(params.length) url += '?'+params.join('&');
+  const r = await fetch(url);
+  return r.json();
+}
+
+async function loadData(){
+  const data = await fetchData();
+  renderTable(data);
+  renderChart(data);
+  renderSummary(data);
+  loadLeaderboard(); // update leaderboard
+}
+
+function renderTable(data){
+  const tbody = document.querySelector('#dataTable tbody');
+  tbody.innerHTML='';
+  data.forEach(row=>{
+    const tr = document.createElement('tr');
+    tr.innerHTML = `<td>${row.Time}</td><td>${row.User||''}</td><td>${row.Status}</td>`;
+    tbody.appendChild(tr);
+  });
+}
+
+function renderSummary(data){
+  const total = data.length;
+  const focused = data.filter(r=>r.Status && r.Status.toLowerCase().startsWith('focus')).length;
+  const pct = total>0?((focused/total)*100).toFixed(1):0;
+  document.getElementById('summary').innerHTML = `<b>Total Records:</b> ${total} | <b>Focused:</b> ${focused} (${pct}%) | <b>Not Focused:</b> ${total-focused} (${(100-pct).toFixed(1)}%)`;
+}
+
+function renderChart(data){
+  const times = data.map(d=>d.Time);
+  const values = data.map(d=> d.Status && d.Status.toLowerCase().startsWith('focus') ? 1 : 0 );
+  // reduce density
+  const reducedTimes=[], reducedValues=[];
+  const step = Math.max(1, Math.floor(values.length/150)); // aim ~150 points
+  for(let i=0;i<times.length;i+=step){
+    reducedTimes.push(times[i]);
+    reducedValues.push(values[i]);
+  }
+  updateChart(reducedTimes, reducedValues);
+}
+
+// update chart (fill green/red)
+function updateChart(labels, values){
+  if(myChart) myChart.destroy();
+  const ctx = document.getElementById('focusChart').getContext('2d');
+  myChart = new Chart(ctx, {
+    type:'line',
+    data:{
+      labels: labels,
+      datasets:[{
+        label:'Focus (Green) / Not (Red)',
+        data: values,
+        borderWidth:2,
+        pointRadius:0,
+        tension:0.3,
+        fill:true,
+        backgroundColor:'rgba(0,150,0,0.2)',
+        borderColor:'green',
+        segment:{
+          borderColor: ctx => ctx.p0.parsed.y === 1 ? 'green' : 'red',
+          backgroundColor: ctx => ctx.p0.parsed.y === 1 ? 'rgba(0,150,0,0.25)' : 'rgba(255,0,0,0.18)'
+        }
+      }]
+    },
+    options:{
+      scales:{
+        x:{ticks:{autoSkip:true,maxTicksLimit:20,maxRotation:45,minRotation:45}},
+        y:{suggestedMin:-0.1,suggestedMax:1.1, ticks:{stepSize:0.5}}
+      }
+    }
+  });
+}
+
+// leaderboard (focus score per user)
+async function loadLeaderboard(){
+  let url = '/api/score';
+  if(currentPreset && currentPreset!=='all' && currentPreset!=='range') url += '?preset='+currentPreset;
+  if(currentPreset==='range' && currentStart) url += '?start='+encodeURIComponent(currentStart)+'&end='+encodeURIComponent(currentEnd);
+  const res = await fetch(url);
+  const scores = await res.json();
+  const div = document.getElementById('leaderboard');
+  if(!scores || scores.length===0){ div.innerHTML=''; return; }
+  // show top 5
+  let html = '<b>Leaderboard</b><ol>';
+  scores.slice(0,5).forEach(s=>{
+    html += `<li>${s.user}: ${s.percent}% (${s.focused}/${s.total})</li>`;
+  });
+  html += '</ol>';
+  div.innerHTML = html;
+}
+
+// filters and controls
+function setPreset(p){ currentPreset = p; currentStart=null; currentEnd=null; document.getElementById('startInput').value=''; document.getElementById('endInput').value=''; loadData(); }
+function reloadWithRange(){ const s=document.getElementById('startInput').value; const e=document.getElementById('endInput').value; if(!s||!e){ alert('Choose both start and end'); return;} currentPreset='range'; currentStart=s; currentEnd=e; loadData(); }
+function downloadCSV(){ let url='/download/csv'; const params=[]; if(currentPreset && currentPreset!=='all' && currentPreset!=='range') params.push('preset='+currentPreset); if(currentPreset==='range' && currentStart) params.push('start='+encodeURIComponent(currentStart)); if(currentPreset==='range' && currentEnd) params.push('end='+encodeURIComponent(currentEnd)); if(params.length) url += '?'+params.join('&'); window.location = url; }
+
+function onUserChange(){ loadData(); loadLeaderboard(); }
+
+// ===== LIVE SSE =====
+function toggleLive(){
+  const btn = document.getElementById('liveToggle');
+  if(!liveEnabled){
+    es = new EventSource('/stream');
+    es.addEventListener('update', e=>{
+      try{
+        const arr = JSON.parse(e.data); // full records tail
+        // display last 400
+        const tail = arr.slice(-400);
+        renderTable(tail);
+        renderChart(tail);
+        renderSummary(tail);
+      }catch(err){console.error(err)}
+    });
+    es.addEventListener('alert', e=>{
+      try{
+        const payload = JSON.parse(e.data);
+        showNotification(payload.user, payload.message);
+      }catch(err){console.error(err)}
+    });
+    es.onerror = function(){ console.warn('SSE error'); }
+    liveEnabled = true; btn.textContent='Stop Live'; document.getElementById('liveIndicator').style.display='inline';
+  } else {
+    if(es){ es.close(); es=null; }
+    liveEnabled=false; btn.textContent='Start Live'; document.getElementById('liveIndicator').style.display='none';
+    loadData();
+  }
+}
+
+// in-page and browser notification
+function showNotification(user, message){
+  // in-page
+  const area = document.getElementById('notifyArea');
+  const node = document.createElement('div');
+  node.className='notify';
+  node.innerHTML = `<b>Alert:</b> ${message}`;
+  area.prepend(node);
+  // browser notification
+  if("Notification" in window){
+    if(Notification.permission === "granted"){
+      new Notification(`FocusBuddy: ${user}`, { body: message });
+    } else if(Notification.permission !== "denied"){
+      Notification.requestPermission().then(p=>{
+        if(p==="granted") new Notification(`FocusBuddy: ${user}`, { body: message });
+      });
+    }
+  }
+}
+
+// initial load
+loadData();
+loadLeaderboard();
+loadUsers();
+</script>
+</body>
+</html>
